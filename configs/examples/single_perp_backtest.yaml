@@ -1,0 +1,42 @@
+version: 1
+run_name: example_single_perp
+data:
+  mode: synthetic
+  instruments:
+    - hyperliquid:mainnet:perp:default:BTC
+  interval: 1m
+  start: "2026-01-01T00:00:00Z"
+  end: "2026-01-01T00:10:00Z"
+  synthetic:
+    start_price: "42000"
+    bars: 10
+    step: "100"
+account:
+  initial_balance: "10000"
+  account_mode: standard
+  margin_mode: cross
+  leverage: 3
+strategy:
+  name: buy_and_hold
+  params:
+    side: long
+    hold_bars: 8
+sizing:
+  mode: fixed_notional
+  value: "1000"
+execution:
+  order_type: market
+  fill_timing: next_bar_open
+  intrabar_policy: pessimistic
+  slippage_bps: "1"
+  end_of_run: force_close
+costs:
+  maker_fee_bps: "1.5"
+  taker_fee_bps: "4.5"
+  funding: true
+risk:
+  take_profit_pct: "0.05"
+  stop_loss_pct: "0.02"
+outputs:
+  root: var
+  formats: ["jsonl", "csv"]
