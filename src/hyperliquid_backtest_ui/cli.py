@@ -19,6 +19,7 @@ def serve(
     port: Annotated[int, typer.Option("--port")] = 8765,
     ui_root: Annotated[Path, typer.Option("--ui-root")] = Path("var/ui"),
     core_var_root: Annotated[Path, typer.Option("--core-var-root")] = Path("var"),
+    legacy_root: Annotated[Path, typer.Option("--legacy-root")] = Path("backtest_runs"),
     dev_origin: Annotated[str | None, typer.Option("--dev-origin")] = None,
     timeout_seconds: Annotated[int, typer.Option("--timeout-seconds")] = 7200,
 ) -> None:
@@ -31,6 +32,7 @@ def serve(
         create_app(
             ui_root,
             core_runtime_root=core_var_root,
+            legacy_root=legacy_root,
             host=host,
             port=port,
             dev_origin=dev_origin,

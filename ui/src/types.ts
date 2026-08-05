@@ -113,6 +113,42 @@ export type RunRecord = {
   series?: Array<{ series_id: string; name: string; unit: string; columns: string[] }>;
 };
 
+export type LegacyCandidate = {
+  source_key: string;
+  engine_run_id: string;
+  name: string;
+  status: string;
+  created_at_ms: number;
+  completed_at_ms?: number | null;
+  source_folder: string;
+  artifact_count: number;
+  has_config: boolean;
+  has_prompt: boolean;
+  imported: boolean;
+  execution_id?: string | null;
+  ui_name?: string | null;
+};
+
+export type LegacyFolder = {
+  name: string;
+  path: string;
+  run_count: number;
+};
+
+export type LegacyImportResponse = {
+  imported: number;
+  already_imported: number;
+  not_found?: string[];
+  runs: Array<{
+    execution_id: string;
+    name: string;
+    engine_run_id: string;
+    source_key?: string;
+    already_imported: boolean;
+  }>;
+  message?: string;
+};
+
 export type ChartResponse = {
   execution_id: string;
   start_ms: number | null;

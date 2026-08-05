@@ -62,8 +62,17 @@ class DeleteIntentResponse(StrictBaseModel):
 
 
 class DeleteRunRequest(StrictBaseModel):
-    name: str
     token: str
+    # Kept as an optional compatibility field for older API clients. The UI
+    # no longer asks users to type the run name; the one-use delete token is
+    # the confirmation proof.
+    name: str | None = None
+
+
+class LegacyImportRequest(StrictBaseModel):
+    source_keys: list[str] | None = Field(default=None, max_length=100)
+    engine_run_ids: list[str] | None = Field(default=None, max_length=100)
+    folder: str | None = Field(default=None, max_length=500)
 
 
 class CommentRequest(StrictBaseModel):

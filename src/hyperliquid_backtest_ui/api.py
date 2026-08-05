@@ -18,6 +18,7 @@ from hyperliquid_backtest.adapters.hyperliquid.rest import HyperliquidInfoClient
 from hyperliquid_backtest_ui.models import (
     CommentRequest,
     DeleteRunRequest,
+    LegacyImportRequest,
     RunDraft,
 )
 from hyperliquid_backtest_ui.security import CSRF_HEADER, LocalSecurity, SecurityConfig
@@ -33,6 +34,7 @@ def create_app(
     ui_root: str | Path = "var/ui",
     *,
     core_runtime_root: str | Path = "var",
+    legacy_root: str | Path = "backtest_runs",
     host: str = "127.0.0.1",
     port: int = 8765,
     dev_origin: str | None = None,
@@ -41,6 +43,7 @@ def create_app(
     service = UiBacktestService(
         Path(ui_root),
         core_runtime_root=Path(core_runtime_root),
+        legacy_root=Path(legacy_root),
         timeout_seconds=timeout_seconds,
     )
     security = LocalSecurity(SecurityConfig(host=host, port=port, dev_origin=dev_origin))
@@ -265,8 +268,31 @@ def create_app(
             raise _http(404, "artifact_missing", "Artifact file is missing") from exc
 
     @app.post("/api/v1/legacy/import")
-    async def import_legacy() -> dict[str, Any]:
-        return service.import_legacy_runs()
+    async def import_legacy(request: LegacyImportRequest | None = None) -> dict[str, Any]:
+        try:
+            source_keys = None
+            folder = None
+            if request:
+                source_keys = request.source_keys or request.engine_run_ids
+                folder = request.folder
+            return service.import_legacy_runs(source_keys, folder=folder)
+        except ValueError as exc:
+            raise HTTPException(
+                status_code=400,
+                detail={"code": "invalid_legacy_folder", "message": str(exc)},
+            ) from exc
+
+    @app.get("/api/v1/legacy/candidates")
+    async def legacy_candidates(
+        folder: Annotated[str | None, Query(max_length=500)] = None,
+    ) -> dict[str, Any]:
+        try:
+            return service.legacy_candidates(folder)
+        except ValueError as exc:
+            raise HTTPException(
+                status_code=400,
+                detail={"code": "invalid_legacy_folder", "message": str(exc)},
+            ) from exc
 
     dist = Path(__file__).resolve().parents[2] / "ui" / "dist"
     if dist.exists():

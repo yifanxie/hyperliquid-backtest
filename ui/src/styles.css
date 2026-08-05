@@ -220,6 +220,85 @@ label {
   gap: 14px;
 }
 
+.history-view {
+  display: grid;
+  gap: 14px;
+}
+
+.muted-text {
+  max-width: 720px;
+  margin: 0;
+  color: #69776f;
+  font-size: 12px;
+}
+
+.folder-browser {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.folder-chip {
+  align-items: center;
+  background: #eef2ff;
+  border: 1px solid #c7d2fe;
+  color: #273469;
+  display: inline-flex;
+  gap: 6px;
+  padding: 7px 10px;
+}
+
+.folder-chip.active {
+  background: #273469;
+  border-color: #273469;
+  color: #fff;
+}
+
+.folder-chip small {
+  color: inherit;
+  opacity: 0.72;
+}
+
+.legacy-list {
+  display: grid;
+  gap: 8px;
+  margin-top: 12px;
+}
+
+.legacy-row {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 10px;
+  border: 1px solid #d8ded6;
+  border-radius: 7px;
+  padding: 9px 10px;
+  color: #17201c;
+  background: #fbfcfa;
+}
+
+.legacy-row input {
+  width: auto;
+}
+
+.legacy-row span {
+  display: grid;
+  gap: 3px;
+  min-width: 0;
+}
+
+.legacy-row small {
+  overflow-wrap: anywhere;
+  color: #69776f;
+}
+
+.legacy-row em {
+  color: #1f6d3c;
+  font-size: 12px;
+  font-style: normal;
+  text-align: right;
+}
+
 .run-list {
   max-height: calc(100vh - 36px);
   overflow: auto;

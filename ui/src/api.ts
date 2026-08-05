@@ -1,5 +1,5 @@
 import Decimal from "decimal.js";
-import type { Capabilities, ChartResponse, RunDraft, RunRecord, ValidationResponse } from "./types";
+import type { Capabilities, ChartResponse, LegacyCandidate, LegacyFolder, LegacyImportResponse, RunDraft, RunRecord, ValidationResponse } from "./types";
 
 const apiBase = import.meta.env.VITE_API_BASE ?? "";
 
@@ -25,6 +25,25 @@ export async function listRuns(): Promise<{ runs: RunRecord[]; next_cursor?: str
   return request("/api/v1/runs");
 }
 
+export async function getLegacyCandidates(folder?: string): Promise<{
+  runs: LegacyCandidate[];
+  folders: LegacyFolder[];
+  folder: string;
+  parent_folder?: string | null;
+  import_root: string;
+  message?: string;
+}> {
+  const query = folder ? `?folder=${encodeURIComponent(folder)}` : "";
+  return request(`/api/v1/legacy/candidates${query}`);
+}
+
+export async function importLegacyRuns(sourceKeys?: string[], folder?: string): Promise<LegacyImportResponse> {
+  return request("/api/v1/legacy/import", {
+    method: "POST",
+    body: { ...(sourceKeys?.length ? { source_keys: sourceKeys } : {}), ...(folder ? { folder } : {}) }
+  });
+}
+
 export async function getRun(executionId: string): Promise<RunRecord> {
   return request(`/api/v1/runs/${executionId}`);
 }
@@ -45,8 +64,8 @@ export async function createDeleteIntent(executionId: string): Promise<{ token: 
   return request(`/api/v1/runs/${executionId}/delete-intent`, { method: "POST", body: {} });
 }
 
-export async function deleteRun(executionId: string, name: string, token: string): Promise<void> {
-  await request(`/api/v1/runs/${executionId}`, { method: "DELETE", body: { name, token } });
+export async function deleteRun(executionId: string, token: string): Promise<void> {
+  await request(`/api/v1/runs/${executionId}`, { method: "DELETE", body: { token } });
 }
 
 export async function uploadSeries(executionId: string, name: string, unit: string, file: File): Promise<unknown> {
