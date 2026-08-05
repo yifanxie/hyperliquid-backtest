@@ -9,6 +9,8 @@ var/
 dist/
 build/
 *.egg-info/
+ui/node_modules/
+ui/dist/
 
 # Local datasets and generated market data
 data/

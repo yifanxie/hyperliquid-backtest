@@ -31,9 +31,10 @@ dev = [
 
 [project.scripts]
 hlbt = "hyperliquid_backtest.interfaces.cli.main:app"
+hlbt-ui = "hyperliquid_backtest_ui.cli:app"
 
 [tool.hatch.build.targets.wheel]
-packages = ["src/hyperliquid_backtest"]
+packages = ["src/hyperliquid_backtest", "src/hyperliquid_backtest_ui"]
 
 [tool.pytest.ini_options]
 pythonpath = ["src"]

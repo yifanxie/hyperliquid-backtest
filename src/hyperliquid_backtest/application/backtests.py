@@ -12,8 +12,16 @@ from hyperliquid_backtest.application.market_data import MarketDataService
 from hyperliquid_backtest.config import BacktestConfig
 from hyperliquid_backtest.data.catalog import Catalog
 from hyperliquid_backtest.data.quality import inspect_candles
-from hyperliquid_backtest.data.storage import RunPaths, stable_hash, write_csv, write_json, write_jsonl
+from hyperliquid_backtest.data.storage import (
+    RunPaths,
+    write_csv,
+    write_json,
+    write_jsonl,
+    write_parquet,
+    write_yaml,
+)
 from hyperliquid_backtest.domain.common import StrictBaseModel
+from hyperliquid_backtest.domain.market_events import Candle, FundingRate
 from hyperliquid_backtest.engine.backtest import BacktestEngine, BacktestEngineResult
 from hyperliquid_backtest.strategies.registry import StrategyRegistry, default_registry
 
@@ -91,7 +99,7 @@ class BacktestService:
         candles, funding = await self.market_data.load_for_backtest(config)
         engine = BacktestEngine(config, registry=self.registry)
         result = engine.run(candles, funding)
-        self._persist_result(config, result, created_at_ms)
+        self._persist_result(config, result, candles, funding, created_at_ms)
         return result
 
     def get(self, run_id: str) -> PersistedRun:
@@ -117,9 +125,14 @@ class BacktestService:
         self,
         config: BacktestConfig,
         result: BacktestEngineResult,
+        candles: list[Candle],
+        funding: list[FundingRate],
         created_at_ms: int,
     ) -> None:
         paths = RunPaths.for_run(config.outputs.root, result.run_id)
+        write_yaml(paths.config, config.model_dump(mode="json", exclude_none=True))
+        write_parquet(paths.candles, candles)
+        write_parquet(paths.funding, funding)
         write_json(paths.manifest, result.manifest)
         write_json(paths.summary, result.summary)
         write_jsonl(paths.orders, result.orders)
@@ -128,9 +141,17 @@ class BacktestService:
         write_jsonl(paths.equity, result.equity_curve)
         write_jsonl(paths.logs, result.logs)
         if "csv" in config.outputs.formats:
-            write_csv(paths.root / "fills.csv", [fill.model_dump(mode="json") for fill in result.fills])
-            write_csv(paths.root / "ledger.csv", [entry.model_dump(mode="json") for entry in result.ledger])
-            write_csv(paths.root / "equity.csv", [point.model_dump(mode="json") for point in result.equity_curve])
+            write_csv(
+                paths.root / "fills.csv", [fill.model_dump(mode="json") for fill in result.fills]
+            )
+            write_csv(
+                paths.root / "ledger.csv",
+                [entry.model_dump(mode="json") for entry in result.ledger],
+            )
+            write_csv(
+                paths.root / "equity.csv",
+                [point.model_dump(mode="json") for point in result.equity_curve],
+            )
         self.catalog.upsert_run(
             run_id=result.run_id,
             run_name=config.run_name,
@@ -142,6 +163,9 @@ class BacktestService:
             simulation_hash=result.manifest["simulation_hash"],
         )
         for name, path in {
+            "config.yaml": paths.config,
+            "candles.parquet": paths.candles,
+            "funding.parquet": paths.funding,
             "manifest.json": paths.manifest,
             "summary.json": paths.summary,
             "orders.jsonl": paths.orders,

@@ -6,6 +6,7 @@ from hyperliquid_backtest.adapters.files.local import LocalFileMarketData
 from hyperliquid_backtest.adapters.hyperliquid.rest import HyperliquidInfoClient
 from hyperliquid_backtest.config import BacktestConfig
 from hyperliquid_backtest.data.normalize import synthetic_candles
+from hyperliquid_backtest.data.numerai_crypto import resolve_numerai_universe
 from hyperliquid_backtest.domain.market_events import Candle, FundingRate
 
 
@@ -52,6 +53,27 @@ class MarketDataService:
             )
 
         client = HyperliquidInfoClient()
+        if config.strategy.name == "numerai_crypto_weekly_top":
+            resolution = await resolve_numerai_universe(config, client)
+            candles = [
+                candle
+                for instrument_candles in resolution.candles_by_instrument.values()
+                for candle in instrument_candles
+            ]
+            rates: list[FundingRate] = []
+            if config.costs.funding:
+                for instrument_id in config.data.instruments:
+                    async for rate in client.fetch_funding(
+                        instrument_id,
+                        config.data.start,
+                        config.data.end,
+                    ):
+                        rates.append(rate)
+            return sorted(candles, key=lambda item: (item.open_time, item.instrument_id)), sorted(
+                rates,
+                key=lambda item: (item.timestamp, item.instrument_id),
+            )
+
         candles = []
         rates = []
         for instrument_id in config.data.instruments:

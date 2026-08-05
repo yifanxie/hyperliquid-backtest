@@ -111,7 +111,16 @@ class BacktestEngine:
             for instrument_id in self.config.data.instruments
         }
         self.registry = registry or default_registry()
-        self.strategy = self.registry.create(config.strategy.name, config.strategy.params)
+        instrument_metadata = config.strategy.params.get("resolved_instrument_metadata", {})
+        self.instruments = self.instruments | {
+            instrument_id: Instrument.model_validate(metadata)
+            for instrument_id, metadata in instrument_metadata.items()
+        }
+        strategy_params = dict(config.strategy.params)
+        if config.strategy.name == "numerai_crypto_weekly_top":
+            strategy_params.setdefault("take_profit_pct", config.risk.take_profit_pct)
+            strategy_params.setdefault("stop_loss_pct", config.risk.stop_loss_pct)
+        self.strategy = self.registry.create(config.strategy.name, strategy_params)
         self.fee_model = StaticFeeModel(config.costs.maker_fee_bps, config.costs.taker_fee_bps)
         self.funding_model = HourlyFundingModel()
         self.margin_model = SimpleMarginModel()
@@ -153,15 +162,20 @@ class BacktestEngine:
             marks.update({instrument_id: candle.close for instrument_id, candle in frame.candles.items()})
 
             self._apply_due_funding(timestamp, funding_by_time, frame, marks)
-            self._fill_pending_orders(frame, marks)
+            self._fill_pending_orders(frame, marks, fill_timing="next_bar_open")
             self._check_liquidations(frame, marks)
             self._check_position_exits(frame, marks)
             self._record_equity(timestamp, marks)
 
             intents = self.strategy.on_market_frame(context, frame)
             self._submit_intents(intents, frame, marks)
-            if self.config.execution.fill_timing == "same_bar_close":
-                self._fill_pending_orders(frame, marks, use_close=True)
+            close_fills = self._fill_pending_orders(
+                frame,
+                marks,
+                use_close=True,
+                fill_timing="same_bar_close",
+            )
+            if close_fills or self.config.execution.fill_timing == "same_bar_close":
                 self._record_equity(frame.timestamp, marks)
 
         if self.config.execution.end_of_run == "force_close":
@@ -239,11 +253,13 @@ class BacktestEngine:
             self._reject_intent(intent, frame.timestamp, "missing mark price", group_id)
             return
 
-        exit_plan = intent.exit_plan or config_exit_plan(
-            self.config.risk.take_profit_pct,
-            self.config.risk.stop_loss_pct,
-            self.config.risk.trailing_stop_pct,
-        )
+        exit_plan = intent.exit_plan
+        if exit_plan is None:
+            exit_plan = config_exit_plan(
+                self.config.risk.take_profit_pct,
+                self.config.risk.stop_loss_pct,
+                self.config.risk.trailing_stop_pct,
+            )
 
         if intent.quantity is not None:
             quantity = instrument.quantize_size(abs(intent.quantity))
@@ -277,8 +293,11 @@ class BacktestEngine:
                 return
             quantity = min(quantity, abs(position.quantity))
 
+        validation_price = price
+        if intent.order_type in {OrderType.MARKET, OrderType.STOP_MARKET}:
+            validation_price = instrument.quantize_price(price)
         validation_errors = instrument.validate_order(
-            price,
+            validation_price,
             quantity,
             self.config.account.leverage,
             self.config.account.margin_mode,
@@ -314,6 +333,7 @@ class BacktestEngine:
             limit_price=intent.limit_price,
             trigger_price=intent.trigger_price,
             time_in_force=intent.time_in_force,
+            fill_timing=intent.fill_timing or self.config.execution.fill_timing,
             reduce_only=intent.reduce_only,
             client_order_id=intent.client_order_id,
             group_id=group_id,
@@ -346,6 +366,7 @@ class BacktestEngine:
             limit_price=intent.limit_price,
             trigger_price=intent.trigger_price,
             time_in_force=intent.time_in_force,
+            fill_timing=intent.fill_timing or self.config.execution.fill_timing,
             reduce_only=intent.reduce_only,
             client_order_id=intent.client_order_id,
             group_id=group_id,
@@ -363,11 +384,19 @@ class BacktestEngine:
         marks: dict[str, Decimal],
         *,
         use_close: bool = False,
-    ) -> None:
+        fill_timing: str | None = None,
+    ) -> int:
         still_pending: list[Order] = []
+        filled_count = 0
         for order in self.pending_orders:
             candle = frame.candles.get(order.instrument_id)
             if candle is None:
+                still_pending.append(order)
+                continue
+            if fill_timing is not None and order.fill_timing != fill_timing:
+                still_pending.append(order)
+                continue
+            if use_close and order.created_at != frame.timestamp:
                 still_pending.append(order)
                 continue
             if not use_close and order.created_at >= frame.timestamp:
@@ -378,7 +407,9 @@ class BacktestEngine:
                 still_pending.append(order)
                 continue
             self._apply_fill(order, candle.close_time if use_close else candle.open_time, fill_price, marks)
+            filled_count += 1
         self.pending_orders = still_pending
+        return filled_count
 
     def _match_order(self, order: Order, candle: Candle, *, use_close: bool) -> Decimal | None:
         liquidity = LiquidityRole.TAKER
@@ -641,6 +672,21 @@ class BacktestEngine:
             "funding": [entry.model_dump(mode="json") for entry in self.ledger if entry.entry_type == LedgerEntryType.FUNDING],
         }
         run_id = f"run_{stable_hash(run_seed)[:16]}"
+        approximations = [
+            "bar_fidelity",
+            f"intrabar_{self.config.execution.intrabar_policy}",
+            "full_close_liquidation_approximation",
+            "static_fee_schedule",
+        ]
+        if self.config.strategy.name == "numerai_crypto_weekly_top":
+            approximations.extend(
+                [
+                    "numerai_rank_fallback",
+                    "hyperliquid_candle_availability_proxy",
+                    "daily_close_exit_policy",
+                    "same_symbol_position_aggregation",
+                ]
+            )
         return BacktestSummary(
             run_id=run_id,
             run_name=self.config.run_name,
@@ -657,12 +703,7 @@ class BacktestEngine:
             trades=len(self.fills),
             winning_trades=sum(1 for fill in realized_fills if fill.realized_pnl > 0),
             losing_trades=sum(1 for fill in realized_fills if fill.realized_pnl < 0),
-            approximations=[
-                "bar_fidelity",
-                f"intrabar_{self.config.execution.intrabar_policy}",
-                "full_close_liquidation_approximation",
-                "static_fee_schedule",
-            ],
+            approximations=approximations,
         )
 
     def _manifest(self, summary: BacktestSummary, candles: list[Candle]) -> dict[str, object]:
@@ -674,16 +715,28 @@ class BacktestEngine:
                 "ledger": [entry.model_dump(mode="json") for entry in self.ledger],
             }
         )
+        config_hash = stable_hash(self.config.model_dump(mode="json", exclude_none=True))
+        dataset_hash = stable_hash([candle.model_dump(mode="json") for candle in candles])
         return {
             "run_id": summary.run_id,
             "run_name": summary.run_name,
-            "schema_version": 1,
+            "schema_version": 2,
+            "hash_schema_version": 1,
             "fidelity": "bar",
             "simulation_hash": simulation_hash,
-            "config_hash": stable_hash(self.config.model_dump(mode="json", exclude_none=True)),
-            "dataset_hash": stable_hash([candle.model_dump(mode="json") for candle in candles]),
+            "config_hash": config_hash,
+            "dataset_hash": dataset_hash,
             "approximations": summary.approximations,
             "engine": "hyperliquid_backtest.engine.backtest.BacktestEngine",
+            "provenance": {
+                "engine_module": "hyperliquid_backtest.engine.backtest",
+                "engine_class": "BacktestEngine",
+                "artifacts": {
+                    "config": "config.yaml",
+                    "candles": "candles.parquet",
+                    "funding": "funding.parquet",
+                },
+            },
         }
 
     def _max_drawdown(self) -> Decimal:

@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from decimal import Decimal
 from enum import StrEnum
-from typing import Any
+from typing import Any, Literal
 from uuid import uuid4
 
 from pydantic import Field, field_validator, model_validator
@@ -66,6 +66,7 @@ class OrderStatus(StrEnum):
 class ExitReason(StrEnum):
     TAKE_PROFIT = "take_profit"
     STOP_LOSS = "stop_loss"
+    MAX_HOLD = "max_hold"
     SIGNAL = "signal"
     END_OF_RUN = "end_of_run"
     LIQUIDATION = "liquidation"
@@ -115,6 +116,7 @@ class OrderIntent(StrictBaseModel):
     limit_price: Decimal | None = None
     trigger_price: Decimal | None = None
     time_in_force: TimeInForce = TimeInForce.IOC
+    fill_timing: Literal["next_bar_open", "same_bar_close"] | None = None
     reduce_only: bool = False
     exit_plan: ExitPlan | None = None
     client_order_id: str | None = None
@@ -179,6 +181,7 @@ class Order(StrictBaseModel):
     limit_price: Decimal | None = None
     trigger_price: Decimal | None = None
     time_in_force: TimeInForce = TimeInForce.IOC
+    fill_timing: Literal["next_bar_open", "same_bar_close"] = "next_bar_open"
     reduce_only: bool = False
     status: OrderStatus = OrderStatus.SUBMITTED
     client_order_id: str | None = None
