@@ -155,7 +155,13 @@ class UiDatabase:
 
     def insert_run(self, values: dict[str, Any]) -> None:
         payload = dict(values)
-        payload["normalized_name"] = normalize_name(str(payload["name"]))
+        # Importers may provide a unique internal key while preserving the
+        # original display name (for example, when two legacy runs share the
+        # same run_name). Normal UI-created runs continue to use the normal
+        # NFKC/case-folded name and therefore retain the database uniqueness
+        # guarantee.
+        if "normalized_name" not in payload:
+            payload["normalized_name"] = normalize_name(str(payload["name"]))
         for field in ("benchmarks", "config", "command", "summary", "warnings", "errors"):
             if field in payload:
                 payload[f"{field}_json"] = _json(payload.pop(field))
@@ -202,6 +208,51 @@ class UiDatabase:
             where += " AND deleted_at_ms IS NULL"
         with self._connect() as connection:
             row = connection.execute(f"SELECT * FROM ui_runs WHERE {where}", params).fetchone()
+        return _decode(row) if row else None
+
+    def get_run_by_engine_id(
+        self,
+        engine_run_id: str,
+        *,
+        include_deleted: bool = True,
+    ) -> dict[str, Any] | None:
+        """Return the UI record for an imported/core engine run, including tombstones."""
+        where = "engine_run_id = ?"
+        params: list[Any] = [engine_run_id]
+        if not include_deleted:
+            where += " AND deleted_at_ms IS NULL"
+        with self._connect() as connection:
+            row = connection.execute(
+                f"""
+                SELECT * FROM ui_runs
+                WHERE {where}
+                ORDER BY created_at_ms DESC
+                LIMIT 1
+                """,
+                params,
+            ).fetchone()
+        return _decode(row) if row else None
+
+    def get_run_by_legacy_source_key(
+        self,
+        source_key: str,
+        *,
+        include_deleted: bool = True,
+    ) -> dict[str, Any] | None:
+        where = "command_json = ?"
+        params: list[Any] = [_json(["legacy-import", source_key])]
+        if not include_deleted:
+            where += " AND deleted_at_ms IS NULL"
+        with self._connect() as connection:
+            row = connection.execute(
+                f"""
+                SELECT * FROM ui_runs
+                WHERE {where}
+                ORDER BY created_at_ms DESC
+                LIMIT 1
+                """,
+                params,
+            ).fetchone()
         return _decode(row) if row else None
 
     def list_runs(

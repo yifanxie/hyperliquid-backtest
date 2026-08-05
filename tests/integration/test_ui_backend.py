@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import sqlite3
 import time
 from pathlib import Path
@@ -69,6 +70,149 @@ def test_ui_security_requires_host_and_csrf(tmp_path: Path) -> None:
         headers["x-hlbt-csrf-token"] = session["csrf_token"]
         allowed = client.post("/api/v1/runs/validate", json=_draft("secure"), headers=headers)
         assert allowed.status_code == 200
+
+
+def test_legacy_folder_runs_are_selectable_and_imported_once(tmp_path: Path) -> None:
+    legacy_root = tmp_path / "backtest_runs"
+    source_dir = legacy_root / "legacy_run"
+    results_root = source_dir / "results"
+    artifact_root = results_root / "runs" / "legacy-1"
+    artifact_root.mkdir(parents=True)
+    (source_dir / "input.yaml").write_text(
+        "run_name: legacy_fixture\nversion: 1\n", encoding="utf-8"
+    )
+    (source_dir / "original_prompt.md").write_text(
+        "# Original Backtest Prompt\n\nRun the legacy fixture.\n", encoding="utf-8"
+    )
+    (source_dir / "test_summary.md").write_text("# Legacy summary\n", encoding="utf-8")
+    (artifact_root / "summary.json").write_text(
+        json.dumps({"run_id": "legacy-1", "initial_balance": "10000"}), encoding="utf-8"
+    )
+    write_jsonl(artifact_root / "equity.jsonl", [{"timestamp": 1000, "equity": "10000"}])
+    write_jsonl(artifact_root / "fills.jsonl", [])
+
+    second_source_dir = legacy_root / "legacy_run_2"
+    second_artifact_root = second_source_dir / "results" / "runs" / "legacy-2"
+    second_artifact_root.mkdir(parents=True)
+    (second_source_dir / "input.yaml").write_text(
+        "run_name: legacy_fixture\nversion: 1\n", encoding="utf-8"
+    )
+    (second_source_dir / "original_prompt.md").write_text(
+        "# Original Backtest Prompt\n\nRun the second legacy fixture.\n",
+        encoding="utf-8",
+    )
+    (second_artifact_root / "summary.json").write_text(
+        json.dumps({"run_id": "legacy-2", "initial_balance": "10000"}), encoding="utf-8"
+    )
+    write_jsonl(second_artifact_root / "equity.jsonl", [{"timestamp": 2000, "equity": "10000"}])
+    write_jsonl(second_artifact_root / "fills.jsonl", [])
+
+    app = create_app(tmp_path / "ui", legacy_root=legacy_root)
+    headers = {"host": "127.0.0.1:8765"}
+    with TestClient(app) as client:
+        session = client.get("/api/v1/session", headers=headers).json()
+        headers["x-hlbt-csrf-token"] = session["csrf_token"]
+
+        candidates = client.get("/api/v1/legacy/candidates", headers=headers)
+        assert candidates.status_code == 200
+        assert candidates.json()["import_root"] == "backtest_runs"
+        assert candidates.json()["folders"][0]["path"] == "legacy_run"
+        assert candidates.json()["runs"][0]["source_folder"] == "legacy_run"
+        assert candidates.json()["runs"][0]["has_config"] is True
+        assert candidates.json()["runs"][0]["has_prompt"] is True
+        source_key = candidates.json()["runs"][0]["source_key"]
+
+        scoped = client.get("/api/v1/legacy/candidates?folder=legacy_run", headers=headers)
+        assert scoped.status_code == 200
+        assert scoped.json()["folder"] == "legacy_run"
+        assert scoped.json()["parent_folder"] == ""
+        assert scoped.json()["runs"][0]["source_key"] == source_key
+
+        blocked = client.get("/api/v1/legacy/candidates?folder=../outside", headers=headers)
+        assert blocked.status_code == 400
+
+        imported = client.post(
+            "/api/v1/legacy/import",
+            json={"source_keys": [source_key]},
+            headers=headers,
+        )
+        assert imported.status_code == 200
+        assert imported.json()["imported"] == 1
+        execution_id = imported.json()["runs"][0]["execution_id"]
+
+        detail = client.get(f"/api/v1/runs/{execution_id}", headers=headers)
+        assert detail.status_code == 200
+        payload = detail.json()
+        assert payload["prompt"].endswith("Run the legacy fixture.")
+        assert payload["config"]["run_name"] == "legacy_fixture"
+        artifact_names = {artifact["name"] for artifact in payload["artifacts"]}
+        assert {"summary.json", "legacy_input.yaml", "original_prompt.md"} <= artifact_names
+        assert client.get(
+            f"/api/v1/runs/{execution_id}/artifacts/summary.json", headers=headers
+        ).status_code == 200
+
+        repeated = client.post(
+            "/api/v1/legacy/import",
+            json={"source_keys": [source_key]},
+            headers=headers,
+        )
+        assert repeated.status_code == 200
+        assert repeated.json()["imported"] == 0
+        assert repeated.json()["already_imported"] == 1
+        assert len(client.get("/api/v1/runs", headers=headers).json()["runs"]) == 1
+
+        app.state.ui_service.db.update_run(
+            execution_id,
+            deleted_at_ms=3,
+            status=UiRunStatus.DELETED.value,
+        )
+        after_delete = client.get("/api/v1/legacy/candidates", headers=headers)
+        assert after_delete.status_code == 200
+        assert after_delete.json()["runs"][0]["imported"] is False
+
+        reimported = client.post(
+            "/api/v1/legacy/import",
+            json={"source_keys": [source_key]},
+            headers=headers,
+        )
+        assert reimported.status_code == 200
+        assert reimported.json()["imported"] == 1
+        assert reimported.json()["runs"][0]["name"] == "legacy_fixture"
+
+        second_source_key = candidates.json()["runs"][1]["source_key"]
+        imported_second = client.post(
+            "/api/v1/legacy/import",
+            json={"source_keys": [second_source_key]},
+            headers=headers,
+        )
+        assert imported_second.status_code == 200
+        assert imported_second.json()["runs"][0]["name"] == "legacy_fixture"
+        assert len(client.get("/api/v1/runs", headers=headers).json()["runs"]) == 2
+        assert len(app.state.ui_service.db.list_runs(include_deleted=True)) == 3
+
+
+def test_delete_run_accepts_confirmation_token_without_name(tmp_path: Path) -> None:
+    app = create_app(tmp_path / "ui", host="127.0.0.1", port=8765)
+    app.state.ui_service.db.insert_run(_minimal_run("delete-1", "delete me"))
+    headers = {"host": "127.0.0.1:8765"}
+    with TestClient(app) as client:
+        session = client.get("/api/v1/session", headers=headers).json()
+        headers["x-hlbt-csrf-token"] = session["csrf_token"]
+        intent = client.post(
+            "/api/v1/runs/delete-1/delete-intent", headers=headers, json={}
+        )
+        assert intent.status_code == 200
+        deleted = client.request(
+            "DELETE",
+            "/api/v1/runs/delete-1",
+            headers=headers,
+            json={"token": intent.json()["token"]},
+        )
+        assert deleted.status_code == 204
+        assert client.get("/api/v1/runs", headers=headers).json()["runs"] == []
+        tombstone = app.state.ui_service.db.get_run("delete-1", include_deleted=True)
+        assert tombstone is not None
+        assert tombstone["status"] == UiRunStatus.DELETED.value
 
 
 def test_ui_run_uses_distinct_runtime_roots_for_same_draft(tmp_path: Path) -> None:

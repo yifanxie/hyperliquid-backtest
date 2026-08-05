@@ -18,12 +18,11 @@ import yaml
 
 from hyperliquid_backtest.application.backtests import BacktestService
 from hyperliquid_backtest.config import BacktestConfig
-from hyperliquid_backtest.data.catalog import Catalog
 from hyperliquid_backtest.data.storage import encode_json, write_yaml
 from hyperliquid_backtest.strategies.descriptors import PARAMETER_MODELS
 from hyperliquid_backtest.strategies.registry import default_registry
 from hyperliquid_backtest_ui.charts import build_chart
-from hyperliquid_backtest_ui.db import UiDatabase
+from hyperliquid_backtest_ui.db import UiDatabase, normalize_name
 from hyperliquid_backtest_ui.models import (
     ACTIVE_STATUSES,
     TERMINAL_STATUSES,
@@ -53,16 +52,32 @@ class PreparedRun:
     prompt_source: str
 
 
+@dataclass(frozen=True)
+class LegacyRunSource:
+    source_key: str
+    engine_run_id: str
+    name: str
+    status: str
+    created_at_ms: int
+    completed_at_ms: int | None
+    source_dir: Path
+    artifact_root: Path
+    config_path: Path
+    prompt_path: Path
+
+
 class UiBacktestService:
     def __init__(
         self,
         ui_root: Path,
         *,
         core_runtime_root: Path | None = None,
+        legacy_root: Path | None = None,
         timeout_seconds: int = 7200,
     ) -> None:
         self.ui_root = ui_root
         self.core_runtime_root = core_runtime_root or Path("var")
+        self.legacy_root = legacy_root or Path("backtest_runs")
         self.timeout_seconds = timeout_seconds
         self.db = UiDatabase(ui_root / "ui.sqlite3")
         self.queue: asyncio.Queue[str] = asyncio.Queue()
@@ -444,13 +459,19 @@ class UiBacktestService:
             execution_id=execution_id, token=token, expires_at_ms=expires_at_ms
         )
 
-    def delete_run(self, execution_id: str, *, typed_name: str, token: str) -> None:
+    def delete_run(
+        self,
+        execution_id: str,
+        *,
+        token: str,
+        typed_name: str | None = None,
+    ) -> None:
         run = self.db.get_run(execution_id)
         if run is None:
             raise KeyError("run not found")
         if run["status"] not in TERMINAL_STATUSES:
             raise ValueError("only terminal runs can be deleted")
-        if typed_name != run["name"]:
+        if typed_name is not None and typed_name != run["name"]:
             raise ValueError("typed name does not match")
         timestamp = now_ms()
         if not self.db.consume_delete_intent(execution_id, _token_hash(token), timestamp):
@@ -483,67 +504,301 @@ class UiBacktestService:
             raise FileNotFoundError("artifact file is missing")
         return path, str(artifact["content_type"])
 
-    def import_legacy_runs(self) -> dict[str, Any]:
-        catalog_path = self.core_runtime_root / "catalog.sqlite3"
-        if not catalog_path.exists():
-            return {"imported": 0, "runs": [], "message": "core catalog not found"}
-        catalog = Catalog(catalog_path)
-        imported = []
-        timestamp = now_ms()
-        for legacy in catalog.list_runs():
-            engine_run_id = legacy["run_id"]
-            artifact_root = Path(str(legacy["root"])) / "runs" / engine_run_id
-            summary = _read_json(artifact_root / "summary.json")
-            name = _unique_name(
-                self.db, str(legacy.get("run_name") or engine_run_id), suffix="legacy"
+    def legacy_candidates(self, folder: str | None = None) -> dict[str, Any]:
+        root = self._legacy_root()
+        if not root.exists():
+            return {
+                "runs": [],
+                "folders": [],
+                "folder": "",
+                "parent_folder": None,
+                "import_root": _display_source_path(root),
+                "message": "legacy import root not found",
+            }
+        selected = self._legacy_folder(folder)
+        candidates = []
+        for source in self._discover_legacy_sources(selected):
+            existing = self._legacy_existing_run(source)
+            candidates.append(
+                {
+                    "source_key": source.source_key,
+                    "engine_run_id": source.engine_run_id,
+                    "name": source.name,
+                    "status": source.status,
+                    "created_at_ms": source.created_at_ms,
+                    "completed_at_ms": source.completed_at_ms,
+                    "source_folder": self._legacy_relative_path(source.source_dir),
+                    "artifact_count": len(_registered_artifacts(source.artifact_root)),
+                    "has_config": source.config_path.exists(),
+                    "has_prompt": source.prompt_path.exists(),
+                    "imported": existing is not None,
+                    "execution_id": existing.get("execution_id") if existing else None,
+                    "ui_name": existing.get("name") if existing else None,
+                }
             )
+        return {
+            "runs": candidates,
+            "folders": self._legacy_child_folders(selected),
+            "folder": self._legacy_relative_path(selected),
+            "parent_folder": self._legacy_parent_folder(selected),
+            "import_root": _display_source_path(root),
+        }
+
+    def import_legacy_runs(
+        self,
+        source_keys: list[str] | None = None,
+        *,
+        folder: str | None = None,
+    ) -> dict[str, Any]:
+        root = self._legacy_root()
+        if not root.exists():
+            return {
+                "imported": 0,
+                "already_imported": 0,
+                "runs": [],
+                "message": "legacy import root not found",
+            }
+
+        selected = self._legacy_folder(folder)
+        search_root = root if source_keys else selected
+        records = {
+            source.source_key: source
+            for source in self._discover_legacy_sources(search_root)
+        }
+        selected_keys = set(source_keys) if source_keys else set(records)
+        imported = []
+        already_imported = []
+        not_found = sorted(selected_keys - records.keys())
+        timestamp = now_ms()
+        for source_key in (item for item in records if item in selected_keys):
+            source = records[source_key]
+            existing = self._legacy_existing_run(source)
+            if existing:
+                already_imported.append(
+                    {
+                        "execution_id": existing["execution_id"],
+                        "name": existing["name"],
+                        "engine_run_id": source.engine_run_id,
+                        "source_key": source.source_key,
+                        "already_imported": True,
+                    }
+                )
+                continue
+
+            summary = _read_json(source.artifact_root / "summary.json")
             execution_id = uuid.uuid4().hex
-            config_path = artifact_root / "config.yaml"
-            config_payload = _read_yaml(config_path) if config_path.exists() else {}
+            name = source.name
+            normalized_name = normalize_name(name)
+            if self.db.name_exists(name):
+                # Keep the user-facing legacy name unchanged. The suffix is
+                # only an internal uniqueness key; timestamps and engine IDs
+                # already distinguish imported executions in the UI.
+                normalized_name = f"{normalized_name}::import::{execution_id}"
+            config_payload = _read_yaml(source.config_path) if source.config_path.exists() else {}
+            prompt_text = _read_text(source.prompt_path)
             canonical = yaml.safe_dump(encode_json(config_payload), sort_keys=True)
+            execution_artifact_root = self.ui_root / "runs" / execution_id / "artifacts"
+            execution_artifact_root.mkdir(parents=True, exist_ok=False)
+            for artifact in _registered_artifacts(source.artifact_root):
+                _copy_file(Path(str(artifact["path"])), execution_artifact_root / artifact["name"])
+            for source_path, artifact_name in (
+                (source.config_path, "legacy_input.yaml"),
+                (source.prompt_path, "original_prompt.md"),
+                (source.source_dir / "test_summary.md", "test_summary.md"),
+            ):
+                _copy_file(source_path, execution_artifact_root / artifact_name)
+
             warnings = [
                 f"legacy import retrieved at {_iso_ms(timestamp)}",
-                "legacy run was imported without rerunning the simulation",
+                "legacy run was imported from a local folder without rerunning the simulation",
+                f"source folder: {self._legacy_relative_path(source.source_dir)}",
+                "original triggering command was unavailable",
             ]
             if not config_payload:
                 warnings.append("missing original config.yaml")
+            if not prompt_text:
+                warnings.append("missing original_prompt.md")
+            artifact_names = {item["name"] for item in _registered_artifacts(source.artifact_root)}
+            if not any(name.startswith("candles") for name in artifact_names):
+                warnings.append("missing candle data artifact")
+            if not any(name.startswith("fills") for name in artifact_names):
+                warnings.append("missing fills data artifact")
+            if not any(name.startswith("equity") for name in artifact_names):
+                warnings.append("missing equity data artifact")
             self.db.insert_run(
                 {
                     "execution_id": execution_id,
                     "name": name,
-                    "status": legacy.get("status") or UiRunStatus.COMPLETED.value,
-                    "created_at_ms": int(legacy.get("created_at_ms") or timestamp),
+                    "normalized_name": normalized_name,
+                    "status": source.status,
+                    "created_at_ms": source.created_at_ms or timestamp,
                     "queued_at_ms": None,
                     "started_at_ms": None,
-                    "completed_at_ms": legacy.get("completed_at_ms"),
+                    "completed_at_ms": source.completed_at_ms,
                     "updated_at_ms": timestamp,
                     "deleted_at_ms": None,
-                    "prompt": "",
-                    "prompt_source": "generated",
-                    "strategy_notes": "Imported from the core backtest catalog.",
+                    "prompt": (
+                        prompt_text
+                        or f"Legacy engine run {source.engine_run_id}; original prompt unavailable."
+                    ),
+                    "prompt_source": "user" if prompt_text else "generated",
+                    "strategy_notes": (
+                        "Imported from a local backtest_runs folder without "
+                        "rerunning the simulation."
+                    ),
                     "copied_from_execution_id": None,
                     "benchmarks": ["BTC", "ETH"],
                     "canonical_yaml_sha256": hashlib.sha256(canonical.encode("utf-8")).hexdigest(),
                     "config": config_payload,
-                    "command": ["legacy-import", engine_run_id],
-                    "display_command": shlex.join(["legacy-import", engine_run_id]),
-                    "engine_run_id": engine_run_id,
-                    "runtime_root": str(legacy["root"]),
-                    "artifact_root": str(artifact_root),
+                    "command": ["legacy-import", source.source_key],
+                    "display_command": shlex.join(["legacy-import", source.source_key]),
+                    "engine_run_id": source.engine_run_id,
+                    "runtime_root": str(_legacy_output_root(source.artifact_root)),
+                    "artifact_root": str(execution_artifact_root),
                     "summary": summary,
                     "warnings": warnings,
                     "errors": [],
                     "stdout_path": None,
                     "stderr_path": None,
                     "trash_path": None,
-                    "original_name": legacy.get("run_name"),
+                    "original_name": source.name,
                 }
             )
-            self.db.add_artifacts(execution_id, _registered_artifacts(artifact_root))
+            self.db.add_artifacts(execution_id, _registered_artifacts(execution_artifact_root))
             imported.append(
-                {"execution_id": execution_id, "name": name, "engine_run_id": engine_run_id}
+                {
+                    "execution_id": execution_id,
+                    "name": name,
+                    "engine_run_id": source.engine_run_id,
+                    "source_key": source.source_key,
+                    "already_imported": False,
+                }
             )
-        return {"imported": len(imported), "runs": imported}
+        return {
+            "imported": len(imported),
+            "already_imported": len(already_imported),
+            "not_found": not_found,
+            "runs": imported + already_imported,
+        }
+
+    def _legacy_root(self) -> Path:
+        return self.legacy_root.expanduser().resolve()
+
+    def _legacy_folder(self, folder: str | None) -> Path:
+        root = self._legacy_root()
+        if folder in (None, "", "."):
+            candidate = root
+        else:
+            requested = Path(folder)
+            if requested.is_absolute():
+                raise ValueError("legacy import folder must be relative to the import root")
+            candidate = root / requested
+        resolved = candidate.resolve()
+        if not _is_relative_to(resolved, root):
+            raise ValueError("legacy import folder must stay inside the import root")
+        if not resolved.exists() or not resolved.is_dir():
+            raise ValueError("legacy import folder was not found")
+        return resolved
+
+    def _legacy_relative_path(self, path: Path) -> str:
+        root = self._legacy_root()
+        try:
+            relative = path.resolve().relative_to(root)
+        except ValueError:
+            return path.name
+        return "" if str(relative) == "." else relative.as_posix()
+
+    def _legacy_parent_folder(self, folder: Path) -> str | None:
+        root = self._legacy_root()
+        if folder.resolve() == root:
+            return None
+        return self._legacy_relative_path(folder.parent)
+
+    def _legacy_child_folders(self, folder: Path) -> list[dict[str, Any]]:
+        children = []
+        child_dirs = (item for item in folder.iterdir() if item.is_dir())
+        for child in sorted(child_dirs, key=lambda item: item.name):
+            if child.name.startswith("."):
+                continue
+            try:
+                run_count = len(self._discover_legacy_sources(child))
+            except OSError:
+                run_count = 0
+            children.append(
+                {
+                    "name": child.name,
+                    "path": self._legacy_relative_path(child),
+                    "run_count": run_count,
+                }
+            )
+        return children
+
+    def _discover_legacy_sources(self, folder: Path) -> list[LegacyRunSource]:
+        root = self._legacy_root()
+        runs_dirs: dict[Path, None] = {}
+        if folder.name == "runs":
+            runs_dirs[folder.resolve()] = None
+        if folder.parent.name == "runs":
+            runs_dirs[folder.parent.resolve()] = None
+        for path in folder.rglob("runs"):
+            if path.is_dir():
+                resolved = path.resolve()
+                if _is_relative_to(resolved, root):
+                    runs_dirs[resolved] = None
+
+        sources = []
+        seen_artifact_roots: set[Path] = set()
+        for runs_dir in sorted(runs_dirs):
+            try:
+                artifact_roots = sorted(item for item in runs_dir.iterdir() if item.is_dir())
+            except OSError:
+                continue
+            for artifact_root in artifact_roots:
+                resolved_artifact_root = artifact_root.resolve()
+                if resolved_artifact_root in seen_artifact_roots:
+                    continue
+                if not _is_relative_to(resolved_artifact_root, root):
+                    continue
+                if not _registered_artifacts(resolved_artifact_root):
+                    continue
+                seen_artifact_roots.add(resolved_artifact_root)
+                summary = _read_json(resolved_artifact_root / "summary.json")
+                source_dir = _legacy_source_dir_from_artifact_root(resolved_artifact_root)
+                config_path = resolved_artifact_root / "config.yaml"
+                if not config_path.exists():
+                    config_path = source_dir / "input.yaml"
+                config_payload = _read_yaml(config_path) if config_path.exists() else {}
+                engine_run_id = str(summary.get("run_id") or resolved_artifact_root.name)
+                name = str(
+                    summary.get("run_name")
+                    or config_payload.get("run_name")
+                    or resolved_artifact_root.name
+                )
+                mtime_ms = int(resolved_artifact_root.stat().st_mtime * 1000)
+                sources.append(
+                    LegacyRunSource(
+                        source_key=self._legacy_relative_path(resolved_artifact_root),
+                        engine_run_id=engine_run_id,
+                        name=name,
+                        status=UiRunStatus.COMPLETED.value,
+                        created_at_ms=mtime_ms,
+                        completed_at_ms=mtime_ms,
+                        source_dir=source_dir,
+                        artifact_root=resolved_artifact_root,
+                        config_path=config_path,
+                        prompt_path=source_dir / "original_prompt.md",
+                    )
+                )
+        return sorted(
+            sources,
+            key=lambda source: (source.source_dir.as_posix(), source.engine_run_id),
+        )
+
+    def _legacy_existing_run(self, source: LegacyRunSource) -> dict[str, Any] | None:
+        return self.db.get_run_by_legacy_source_key(
+            source.source_key,
+            include_deleted=False,
+        ) or self.db.get_run_by_engine_id(source.engine_run_id, include_deleted=False)
 
 
 def canonical_yaml_for(config: BacktestConfig) -> str:
@@ -632,6 +887,38 @@ def _registered_artifacts(artifact_root: Path) -> list[dict[str, Any]]:
     return artifacts
 
 
+def _is_relative_to(path: Path, root: Path) -> bool:
+    try:
+        path.relative_to(root)
+    except ValueError:
+        return False
+    return True
+
+
+def _legacy_output_root(artifact_root: Path) -> Path:
+    return artifact_root.parent.parent
+
+
+def _legacy_source_dir_from_artifact_root(artifact_root: Path) -> Path:
+    output_root = _legacy_output_root(artifact_root)
+    return output_root.parent if output_root.name == "results" else output_root
+
+
+def _display_source_path(path: Path) -> str:
+    resolved = path.resolve()
+    try:
+        return str(resolved.relative_to(Path.cwd().resolve()))
+    except ValueError:
+        return resolved.name
+
+
+def _copy_file(source: Path, destination: Path) -> None:
+    if not source.exists() or not source.is_file():
+        return
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(source, destination)
+
+
 def _read_json(path: Path) -> dict[str, Any]:
     if not path.exists():
         return {}
@@ -643,6 +930,12 @@ def _read_yaml(path: Path) -> dict[str, Any]:
     with path.open("r", encoding="utf-8") as handle:
         payload = yaml.safe_load(handle) or {}
     return payload if isinstance(payload, dict) else {}
+
+
+def _read_text(path: Path) -> str:
+    if not path.exists():
+        return ""
+    return path.read_text(encoding="utf-8").strip()
 
 
 def _tail(path: Path, limit: int = 4000) -> str:
@@ -657,15 +950,6 @@ def _tail(path: Path, limit: int = 4000) -> str:
 
 def _token_hash(token: str) -> str:
     return hashlib.sha256(token.encode("utf-8")).hexdigest()
-
-
-def _unique_name(db: UiDatabase, name: str, *, suffix: str) -> str:
-    candidate = name
-    index = 2
-    while db.name_exists(candidate):
-        candidate = f"{name} ({suffix} {index})"
-        index += 1
-    return candidate
 
 
 def _iso_ms(timestamp: int) -> str:

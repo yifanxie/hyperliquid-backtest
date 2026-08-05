@@ -2,23 +2,25 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useForm } from "react-hook-form";
 import * as echarts from "echarts";
-import { Copy, Download, Play, RefreshCw, Save, Trash2, Upload } from "lucide-react";
+import { Copy, Download, FolderOpen, Play, RefreshCw, Save, Trash2, Upload } from "lucide-react";
 import {
   bootstrapSession,
   createDeleteIntent,
   createRun,
   deleteRun,
   formatDecimal,
+  getLegacyCandidates,
   getChart,
   getCloneDraft,
   getRun,
+  importLegacyRuns,
   listRuns,
   saveComment,
   uploadSeries,
   utc,
   validateRun
 } from "./api";
-import type { BacktestConfig, ChartResponse, RunDraft, RunRecord, StrategyDefinition, ValidationResponse } from "./types";
+import type { BacktestConfig, ChartResponse, LegacyCandidate, LegacyFolder, RunDraft, RunRecord, StrategyDefinition, ValidationResponse } from "./types";
 
 const btc = "hyperliquid:mainnet:perp:default:BTC";
 const eth = "hyperliquid:mainnet:perp:default:ETH";
@@ -68,6 +70,13 @@ export default function App() {
   const runs = useQuery({ queryKey: ["runs"], queryFn: listRuns, refetchInterval: 3000 });
   const [selectedRunId, setSelectedRunId] = useState<string | null>(null);
   const [view, setView] = useState<"new" | "history">("new");
+  const [selectedLegacyFolder, setSelectedLegacyFolder] = useState("");
+  const [selectedLegacyKeys, setSelectedLegacyKeys] = useState<string[]>([]);
+  const legacyCandidates = useQuery({
+    queryKey: ["legacy-candidates", selectedLegacyFolder],
+    queryFn: () => getLegacyCandidates(selectedLegacyFolder),
+    enabled: view === "history"
+  });
   const capabilities = session.data?.capabilities;
 
   const form = useForm<RunDraft>({ defaultValues: defaultDraft });
@@ -92,6 +101,17 @@ export default function App() {
       void queryClient.invalidateQueries({ queryKey: ["runs"] });
       setSelectedRunId(result.execution_id);
       setView("history");
+    }
+  });
+
+  const importLegacyMutation = useMutation({
+    mutationFn: (sourceKeys?: string[]) => importLegacyRuns(sourceKeys, selectedLegacyFolder),
+    onSuccess: (result) => {
+      setSelectedLegacyKeys([]);
+      void queryClient.invalidateQueries({ queryKey: ["runs"] });
+      void queryClient.invalidateQueries({ queryKey: ["legacy-candidates"] });
+      const firstRun = result.runs[0];
+      if (firstRun) setSelectedRunId(firstRun.execution_id);
     }
   });
 
@@ -123,6 +143,10 @@ export default function App() {
     setValidation(null);
     setView("new");
   }
+
+  useEffect(() => {
+    setSelectedLegacyKeys([]);
+  }, [selectedLegacyFolder]);
 
   return (
     <div className="app-shell">
@@ -274,9 +298,24 @@ export default function App() {
         )}
 
         {view === "history" && (
-          <div className="history-layout">
-            <RunList runs={runs.data?.runs ?? []} selectedRunId={selectedRunId} onSelect={setSelectedRunId} />
-            {selectedRunId ? <RunDetail executionId={selectedRunId} onCopy={copyRun} /> : <div className="panel empty">Select a run.</div>}
+          <div className="history-view">
+            <LegacyImportPanel
+              candidates={legacyCandidates.data?.runs ?? []}
+              folders={legacyCandidates.data?.folders ?? []}
+              currentFolder={legacyCandidates.data?.folder ?? selectedLegacyFolder}
+              parentFolder={legacyCandidates.data?.parent_folder ?? null}
+              importRoot={legacyCandidates.data?.import_root ?? "backtest_runs"}
+              selectedKeys={selectedLegacyKeys}
+              onFolderChange={setSelectedLegacyFolder}
+              onToggle={(sourceKey) => setSelectedLegacyKeys((current) => current.includes(sourceKey) ? current.filter((key) => key !== sourceKey) : [...current, sourceKey])}
+              onImport={(keys) => importLegacyMutation.mutate(keys)}
+              loading={legacyCandidates.isLoading || importLegacyMutation.isPending}
+              error={legacyCandidates.error ?? importLegacyMutation.error}
+            />
+            <div className="history-layout">
+              <RunList runs={runs.data?.runs ?? []} selectedRunId={selectedRunId} onSelect={setSelectedRunId} />
+              {selectedRunId ? <RunDetail executionId={selectedRunId} onCopy={copyRun} /> : <div className="panel empty">Select a run.</div>}
+            </div>
           </div>
         )}
       </main>
@@ -324,6 +363,87 @@ function ValidationPanel({ validation, error }: { validation: ValidationResponse
   );
 }
 
+function LegacyImportPanel({
+  candidates,
+  folders,
+  currentFolder,
+  parentFolder,
+  importRoot,
+  selectedKeys,
+  onFolderChange,
+  onToggle,
+  onImport,
+  loading,
+  error
+}: {
+  candidates: LegacyCandidate[];
+  folders: LegacyFolder[];
+  currentFolder: string;
+  parentFolder: string | null;
+  importRoot: string;
+  selectedKeys: string[];
+  onFolderChange: (folder: string) => void;
+  onToggle: (sourceKey: string) => void;
+  onImport: (sourceKeys?: string[]) => void;
+  loading: boolean;
+  error: unknown;
+}) {
+  const selectable = candidates;
+  return (
+    <section className="panel legacy-import">
+      <div className="panel-title">
+        <div>
+          <h2>Import existing backtest runs</h2>
+          <p className="muted-text">Import root: {importRoot}{currentFolder ? ` / ${currentFolder}` : ""}</p>
+        </div>
+        <div className="button-row">
+          <button className="secondary" type="button" disabled={loading || selectable.length === 0} onClick={() => onImport()}>
+            <Upload size={16} /> Import all
+          </button>
+          <button type="button" disabled={loading || selectedKeys.length === 0} onClick={() => onImport(selectedKeys)}>
+            <Upload size={16} /> Import selected ({selectedKeys.length})
+          </button>
+        </div>
+      </div>
+      <div className="folder-browser">
+        <button className={!currentFolder ? "folder-chip active" : "folder-chip"} type="button" onClick={() => onFolderChange("")} disabled={loading}>
+          <FolderOpen size={15} /> backtest_runs
+        </button>
+        {parentFolder !== null && (
+          <button className="folder-chip" type="button" onClick={() => onFolderChange(parentFolder)} disabled={loading}>
+            <FolderOpen size={15} /> ..
+          </button>
+        )}
+        {folders.map((folder) => (
+          <button className="folder-chip" type="button" key={folder.path} onClick={() => onFolderChange(folder.path)} disabled={loading}>
+            <FolderOpen size={15} /> {folder.name}
+            <small>{folder.run_count}</small>
+          </button>
+        ))}
+      </div>
+      {error instanceof Error && <p className="error-line">{error.message}</p>}
+      {candidates.length === 0 && !loading && <p className="empty">No previous runs were found in this folder.</p>}
+      <div className="legacy-list">
+        {candidates.map((candidate) => (
+          <label className="legacy-row" key={candidate.source_key}>
+            <input
+              type="checkbox"
+              checked={selectedKeys.includes(candidate.source_key)}
+              disabled={loading}
+              onChange={() => onToggle(candidate.source_key)}
+            />
+            <span>
+              <strong>{candidate.name}</strong>
+              <small>{candidate.engine_run_id} · {candidate.source_folder} · {candidate.artifact_count} artifacts{candidate.has_config ? " · config" : " · no config"}{candidate.has_prompt ? " · prompt" : " · no prompt"}</small>
+            </span>
+            {candidate.imported && <em>Imported{candidate.ui_name ? ` as ${candidate.ui_name}` : ""}</em>}
+          </label>
+        ))}
+      </div>
+    </section>
+  );
+}
+
 function RunList({ runs, selectedRunId, onSelect }: { runs: RunRecord[]; selectedRunId: string | null; onSelect: (id: string) => void }) {
   return (
     <section className="panel run-list">
@@ -348,7 +468,6 @@ function RunDetail({ executionId, onCopy }: { executionId: string; onCopy: (exec
   const [seriesUnit, setSeriesUnit] = useState("value");
   const [seriesFile, setSeriesFile] = useState<File | null>(null);
   const [deleteToken, setDeleteToken] = useState<string | null>(null);
-  const [typedName, setTypedName] = useState("");
 
   useEffect(() => {
     setComment(run.data?.comment?.body ?? "");
@@ -372,7 +491,7 @@ function RunDetail({ executionId, onCopy }: { executionId: string; onCopy: (exec
   const deleteMutation = useMutation({
     mutationFn: () => {
       if (!deleteToken || !run.data) throw new Error("Missing delete token");
-      return deleteRun(executionId, typedName, deleteToken);
+      return deleteRun(executionId, deleteToken);
     },
     onSuccess: () => {
       setDeleteToken(null);
@@ -443,9 +562,8 @@ function RunDetail({ executionId, onCopy }: { executionId: string; onCopy: (exec
       {deleteToken && (
         <div className="modal-backdrop">
           <div className="modal">
-            <h2>Delete Run</h2>
-            <p>This moves the execution folder to trash and keeps a tombstone.</p>
-            <input value={typedName} onChange={(event) => setTypedName(event.target.value)} placeholder={item.name} />
+            <h2>Confirm Delete</h2>
+            <p>Delete <strong>{item.name}</strong>? The execution folder will be moved to trash and a tombstone kept.</p>
             <div className="button-row">
               <button className="secondary" onClick={() => setDeleteToken(null)}>Cancel</button>
               <button className="danger" onClick={() => deleteMutation.mutate()}>Confirm Delete</button>
@@ -466,7 +584,7 @@ function ChartPanel({ chart }: { chart?: ChartResponse }) {
   const chartRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
-    if (!chartRef.current || !chart) return;
+    if (!chartRef.current || !chart || chart.series.length === 0) return;
     const instance = echarts.init(chartRef.current);
     const units = Array.from(new Set(chart.series.map((series) => series.unit)));
     instance.setOption({
@@ -496,6 +614,9 @@ function ChartPanel({ chart }: { chart?: ChartResponse }) {
   }, [chart]);
 
   if (!chart) return <div className="empty">Chart will appear after artifacts are available.</div>;
+  if (chart.series.length === 0) {
+    return <div className="empty">No chart series are available for this run. The imported artifacts do not include a candle timeline.</div>;
+  }
   return (
     <>
       <div className="button-row chart-actions">
